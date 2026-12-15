@@ -1,11 +1,14 @@
-import astropy.time as time
-from typing import Optional, Union, Any
 import re
-import astropy
-import astropy.timeseries
 from pathlib import Path
-import os
-import itertools
+from typing import Any, Optional, Union
+
+import astropy.timeseries
+import astropy.units as u
+import astropy.time as time
+import numpy as np
+
+CIC_TYPES = ("OEM", "AEM", "MEM", "MPM")
+TIME_SCALES = ("utc", "tai", "tt", "tdb")
 
 
 class Header:
@@ -18,7 +21,7 @@ class Header:
         comment: Optional[str],
     ):
         cic_type = cic_type.upper()
-        if cic_type not in ["OEM", "AEM", "MEM", "MPM"]:
+        if cic_type not in CIC_TYPES:
             raise ValueError("Unsupported CIC type")
         self.cic_type = cic_type
         if re.match(r"\d+\.\d+", version) is None:
@@ -48,76 +51,180 @@ class Header:
         self.comment = comment
 
 
+def _parse_kvn_value(line: str) -> tuple[str, str]:
+    keyword, _, value = line.partition("=")
+    return keyword.strip(), value.strip()
+
+
+def _read_header(f) -> tuple[str, Header]:
+    line = f.readline()
+    if not line:
+        raise ValueError("Empty file")
+    keyword, version = _parse_kvn_value(line)
+    parts = keyword.split("_")
+    if len(parts) < 3 or parts[0] != "CIC":
+        raise ValueError("Invalid CIC type in header")
+    cic_type = parts[1].upper()
+
+    comments: list[str] = []
+    line = f.readline()
+    while line.startswith("COMMENT"):
+        comments.append(line[len("COMMENT") :].strip())
+        line = f.readline()
+    comment = "\n".join(comments) if comments else None
+
+    creation_date = _parse_kvn_value(line)[1]
+    line = f.readline()
+    originator = _parse_kvn_value(line)[1]
+    try:
+        header = Header(cic_type, version, creation_date, originator, comment)
+    except ValueError as e:
+        raise ValueError("Invalid header") from e
+    return cic_type, header
+
+
+def _read_meta(f) -> dict[str, str]:
+    line = f.readline()
+    while line and line.strip() != "META_START":
+        line = f.readline()
+    if not line:
+        raise ValueError("META_START not found")
+    meta: dict[str, str] = {}
+    while True:
+        line = f.readline()
+        if not line:
+            raise ValueError("META_STOP not found")
+        stripped = line.strip()
+        if stripped == "META_STOP":
+            break
+        if line.startswith("COMMENT") or not stripped:
+            continue
+        if "=" in line:
+            k, v = _parse_kvn_value(line)
+            meta[k] = v
+    return meta
+
+
+def _is_iso_epoch(token: str) -> bool:
+    return "T" in token and "-" in token
+
+
+def _parse_data_lines(f, scale: str, allowed_fields=(3, 6)):
+    lines = [ln.strip() for ln in f if ln.strip()]
+    if not lines:
+        raise ValueError("No data lines found")
+    first_tokens = lines[0].split()
+    iso = _is_iso_epoch(first_tokens[0])
+    n_fields = len(first_tokens) - (1 if iso else 2)
+    if n_fields not in allowed_fields:
+        raise ValueError(
+            f"Data lines must have one of {allowed_fields} value fields, "
+            f"got {n_fields}"
+        )
+    rows = [ln.split() for ln in lines]
+    for r in rows:
+        if len(r) != len(first_tokens):
+            raise ValueError("Inconsistent number of fields in data lines")
+    if iso:
+        epochs = time.Time([r[0] for r in rows], format="isot", scale=scale)
+        values = np.array([[float(x) for x in r[1:]] for r in rows])
+    else:
+        days = np.array([int(r[0]) for r in rows])
+        secs = np.array([float(r[1]) for r in rows])
+        epochs = time.Time(val=days, val2=secs / 86400.0, format="mjd", scale=scale)
+        values = np.array([[float(x) for x in r[2:]] for r in rows])
+    if not np.all(np.diff(epochs.mjd) > 0):
+        raise ValueError("Epochs must be strictly increasing and unique")
+    return epochs, values
+
+
+def _epoch_tokens(t: time.Time, date_format: str) -> list[str]:
+    if date_format == "mjd":
+        mjd = t.mjd
+        days = np.floor(mjd).astype(int)
+        secs = (mjd - days) * 86400.0
+        return [f"{days[i]} {secs[i]:.6f}" for i in range(len(t))]
+    return [t[i].isot for i in range(len(t))]
+
+
+def _format_rows(epochs: list[str], columns: list[np.ndarray]) -> list[str]:
+    lines = []
+    for i, ep in enumerate(epochs):
+        parts = [ep] + [" ".join(f"{v:.6f}" for v in col[i]) for col in columns]
+        lines.append(" ".join(parts))
+    return lines
+
+
 class CICFile:
-    def __init__(
-        self, header: Header, meta: dict[str, Any], data: astropy.table.QTable
-    ):
+    def __init__(self, header: Header, meta: dict[str, Any], data):
         self.header = header
         self.meta = meta
         self.data = data
 
-    def write(self, path: Path):
-        pass
-
     @classmethod
-    def read(cls, path: os.PathLike):
-
-        with Path(path).open("r") as f:
-            line = f.readline()
-            [cic_type, version] = line.split("=")
-            version = version.strip()
-            cic_type = cic_type.split("_")[1]
+    def read(cls, path):
+        path = Path(path)
+        with path.open("r") as f:
+            cic_type, header = _read_header(f)
             match cic_type:
                 case "OEM":
                     cls_inst = OEMFile
                 case "AEM":
-                    raise NotImplementedError("AEM file parsing is not implemented yet")
+                    cls_inst = AEMFile
                 case "MEM":
                     raise NotImplementedError("MEM file parsing is not implemented yet")
                 case "MPM":
                     raise NotImplementedError("MPM file parsing is not implemented yet")
                 case _:
                     raise ValueError("Invalid CIC type in header")
-            if cls not in [CICFile, cls_inst]:
+            if cls not in (CICFile, cls_inst):
                 raise TypeError(
-                    f"expected to create an instance of {cls} but read file wath of type {cic_type}"
+                    f"expected to create an instance of {cls} but read file was of type {cic_type}"
                 )
-            line = f.readline()
-            if line.startswith("COMMENT"):
-                comment = line[8:].rstrip()
-                line = f.readline()
-            else:
-                comment = None
-            creation_date = line.split("=")[1].strip()
-            line = f.readline()
-            originator = line.split("=")[1].strip()
-            try:
-                header = Header(cic_type, version, creation_date, originator, comment)
-            except ValueError as e:
-                raise ValueError("Invalid header") from e
+            meta = _read_meta(f)
+            data = cls_inst._read_data(f, meta)
+        return cls_inst(header, meta, data)
 
-            while f.readline() != "META_START\n":
-                pass
-            meta_iter = itertools.takewhile(lambda x: x != "META_END\n", f)
-            meta = (
-                line.split("=")
-                for line in meta_iter
-                if line.strip()
-                if not line.startswith("COMMENT")
+    def save_txt(self, path, date_format: str = "mjd"):
+        if self.header.cic_type not in ("OEM", "AEM"):
+            raise NotImplementedError(
+                f"save_txt not implemented for {self.header.cic_type} files"
             )
-            meta = ((k_v[0].strip(), k_v[1].strip()) for k_v in meta if len(k_v) == 2)
-            meta = {k: v for k, v in meta}
+        if date_format not in ("mjd", "iso"):
+            raise ValueError("date_format must be 'mjd' or 'iso'")
+        lines = [
+            f"CIC_{self.header.cic_type}_VERS = {self.header.version}",
+        ]
+        if self.header.comment:
+            for c in self.header.comment.split("\n"):
+                lines.append(f"COMMENT {c}")
+        lines.append(f"CREATION_DATE = {self.header.creation_date.utc.isot}")
+        lines.append(f"ORIGINATOR = {self.header.originator}")
+        lines.append("")
+        lines.append("META_START")
+        lines.append("")
+        for k, v in self.meta.items():
+            lines.append(f"{k} = {v}")
+        lines.append("")
+        lines.append("META_STOP")
+        lines.append("")
+        lines.extend(self._serialize_data(date_format))
+        Path(path).write_text("\n".join(lines) + "\n")
 
-            data=astropy.table.QTable.read(f, format="ascii.ecsv")
-            return cls_inst(header, meta, data)
+    def write(self, path):
+        self.save_txt(path)
+
+    def _serialize_data(self, date_format: str) -> list[str]:
+        raise NotImplementedError
 
 
 class OEMFile(CICFile):
     def __init__(
-        self, header: Header, meta: dict[str, Any], data: astropy.timeseries.TimeSeries
+        self,
+        header: Header,
+        meta: dict[str, Any],
+        data: astropy.timeseries.TimeSeries,
     ):
-        
-        self.data: astropy.timeseries.TimeSeries
         if header.cic_type != "OEM":
             raise ValueError("Not an OEM file")
         try:
@@ -128,7 +235,94 @@ class OEMFile(CICFile):
                 raise ValueError("REF_FRAME must be EME2000")
             self.time_system: str = meta["TIME_SYSTEM"]
             if self.time_system not in ["TAI", "UTC", "TT", "TDB"]:
-                raise ValueError("TIME_SYSTEM must be TAI or UTC")
+                raise ValueError("TIME_SYSTEM must be TAI, UTC, TT or TDB")
         except KeyError as e:
             raise ValueError("Missing required metadata") from e
+        self.data: astropy.timeseries.TimeSeries = data
         super().__init__(header, meta, data)
+
+    @staticmethod
+    def _read_data(f, meta: dict[str, str]) -> astropy.timeseries.TimeSeries:
+        scale = meta["TIME_SYSTEM"].lower()
+        epochs, values = _parse_data_lines(f, scale)
+        ts = astropy.timeseries.TimeSeries(time=epochs)
+        ts["position"] = values[:, :3] * u.km
+        if values.shape[1] == 6:
+            ts["velocity"] = values[:, 3:6] * u.km / u.s
+        return ts
+
+    def _serialize_data(self, date_format: str) -> list[str]:
+        t = self.data.time
+        cols = [np.asarray(self.data["position"].to(u.km).value)]
+        if "velocity" in self.data.colnames:
+            cols.append(np.asarray(self.data["velocity"].to(u.km / u.s).value))
+        return _format_rows(_epoch_tokens(t, date_format), cols)
+
+
+VALID_EULER_SEQUENCES = {
+    "131", "132", "121", "123", "212", "213",
+    "232", "231", "323", "321", "313", "312",
+}
+
+
+class AEMFile(CICFile):
+    def __init__(
+        self,
+        header: Header,
+        meta: dict[str, Any],
+        data: astropy.timeseries.TimeSeries,
+    ):
+        if header.cic_type != "AEM":
+            raise ValueError("Not an AEM file")
+        try:
+            self.object_name: str = meta["OBJECT_NAME"]
+            self.object_id: str = meta["OBJECT_ID"]
+            if meta["REF_FRAME_A"] != "EME2000":
+                raise ValueError("REF_FRAME_A must be EME2000")
+            self.ref_frame_b: str = meta["REF_FRAME_B"]
+            if meta["ATTITUDE_DIR"] != "A2B":
+                raise ValueError("ATTITUDE_DIR must be A2B")
+            self.time_system: str = meta["TIME_SYSTEM"]
+            if self.time_system not in ["TAI", "UTC", "TT", "TDB"]:
+                raise ValueError("TIME_SYSTEM must be TAI, UTC, TT or TDB")
+            self.attitude_type: str = meta["ATTITUDE_TYPE"].upper()
+            if self.attitude_type not in ("QUATERNION", "EULER_ANGLE"):
+                raise ValueError("ATTITUDE_TYPE must be QUATERNION or EULER_ANGLE")
+        except KeyError as e:
+            raise ValueError("Missing required metadata") from e
+        if self.attitude_type == "QUATERNION":
+            if "EULER_ROT_SEQ" in meta:
+                raise ValueError("EULER_ROT_SEQ is not allowed with QUATERNION")
+            self.quaternion_type: str = meta.get("QUATERNION_TYPE", "FIRST").upper()
+            if self.quaternion_type not in ("FIRST", "LAST"):
+                raise ValueError("QUATERNION_TYPE must be FIRST or LAST")
+        else:
+            if "QUATERNION_TYPE" in meta:
+                raise ValueError("QUATERNION_TYPE is not allowed with EULER_ANGLE")
+            self.euler_rot_seq: str = meta.get("EULER_ROT_SEQ", "313")
+            if self.euler_rot_seq not in VALID_EULER_SEQUENCES:
+                raise ValueError(
+                    f"Invalid EULER_ROT_SEQ, must be one of {sorted(VALID_EULER_SEQUENCES)}"
+                )
+        self.data: astropy.timeseries.TimeSeries = data
+        super().__init__(header, meta, data)
+
+    @staticmethod
+    def _read_data(f, meta: dict[str, str]) -> astropy.timeseries.TimeSeries:
+        scale = meta["TIME_SYSTEM"].lower()
+        attitude_type = meta["ATTITUDE_TYPE"].upper()
+        if attitude_type == "QUATERNION":
+            epochs, values = _parse_data_lines(f, scale, allowed_fields=(4,))
+            ts = astropy.timeseries.TimeSeries(time=epochs)
+            ts["attitude"] = values * u.dimensionless_unscaled
+        elif attitude_type == "EULER_ANGLE":
+            epochs, values = _parse_data_lines(f, scale, allowed_fields=(3,))
+            ts = astropy.timeseries.TimeSeries(time=epochs)
+            ts["attitude"] = values * u.deg
+        else:
+            raise ValueError("ATTITUDE_TYPE must be QUATERNION or EULER_ANGLE")
+        return ts
+
+    def _serialize_data(self, date_format: str) -> list[str]:
+        att = np.asarray(self.data["attitude"].value)
+        return _format_rows(_epoch_tokens(self.data.time, date_format), [att])
