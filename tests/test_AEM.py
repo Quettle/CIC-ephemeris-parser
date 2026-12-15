@@ -1,11 +1,16 @@
 import astropy.units as u
 import numpy as np
 import pytest
+import quaternion
 from pathlib import Path
 
 from cic_data_parser.cic_file import AEMFile, CICFile
 
 RESSOURCES = Path(__file__).parent / "ressources"
+
+
+def _att_float(aem):
+    return quaternion.as_float_array(np.asarray(aem.data["attitude"]))
 
 
 def _write_aem(tmp_path, meta_overrides=None, data_lines=None, header_line="CIC_AEM_VERS = 1.0"):
@@ -52,9 +57,15 @@ def test_AEM_quaternion_from_file():
     assert aem.quaternion_type == "FIRST"  # default
     assert aem.data.time.scale == "utc"
     assert len(aem.data) == 4
-    assert aem.data["attitude"].shape == (4, 4)
-    assert aem.data["attitude"].unit.is_equivalent(u.dimensionless_unscaled)
-    assert np.allclose(aem.data["attitude"][0].value, [0.003321, 0.924460, -0.202258, -0.323192])
+    assert aem.data["attitude"].shape == (4,)
+    assert aem.data["attitude"].dtype == np.dtype("quaternion")
+    # canonical scalar-first, normalized
+    assert np.allclose(np.linalg.norm(_att_float(aem), axis=1), 1.0)
+    assert np.allclose(
+        _att_float(aem)[0],
+        np.array([0.003321, 0.924460, -0.202258, -0.323192]) / 0.9999993440342848,
+        atol=1e-6,
+    )
     assert np.allclose(aem.data.time.mjd, 55276.0 + np.array([30, 60, 90, 120]) / 86400.0)
 
 
@@ -72,7 +83,57 @@ def test_AEM_quaternion_last_and_tai():
     assert aem.quaternion_type == "LAST"
     assert aem.time_system == "TAI"
     assert aem.data.time.scale == "tai"
-    assert np.allclose(aem.data["attitude"][0].value, [0.924460, -0.202258, -0.323192, 0.003321])
+    # stored canonical scalar-first even though file is scalar-last
+    assert np.allclose(
+        _att_float(aem)[0],
+        [0.003321, 0.924460, -0.202258, -0.323192],
+        atol=1e-6,
+    )
+
+
+def test_AEM_quaternions_property_and_conversions():
+    aem = AEMFile.read(RESSOURCES / "AEM_test_quaternion.txt")
+    qs = aem.quaternions
+    assert qs.dtype == np.dtype("quaternion")
+    assert qs.shape == (4,)
+    mats = aem.rotation_matrices
+    assert mats.shape == (4, 3, 3)
+    # rotation matrices are orthonormal with det +1
+    assert np.allclose(np.einsum("nij,nkj->nik", mats, mats), np.eye(3), atol=1e-6)
+    assert np.allclose(np.linalg.det(mats), 1.0, atol=1e-6)
+
+
+def test_AEM_euler_converted_to_quaternions():
+    aem = AEMFile.read(RESSOURCES / "AEM_test_euler.txt")
+    qs = aem.quaternions
+    assert qs.shape == (7,)
+    assert np.allclose(abs(qs), 1.0)
+    # first rows are zero angles -> identity quaternion (w=1)
+    assert np.allclose(quaternion.as_float_array(qs)[0], [1.0, 0.0, 0.0, 0.0], atol=1e-6)
+
+
+def test_AEM_rotate_vectors(tmp_path):
+    # 90 deg about z: q = (cos45, 0, 0, sin45); maps x-axis to y-axis
+    c = np.cos(np.pi / 4)
+    s = np.sin(np.pi / 4)
+    p = _write_aem(
+        tmp_path,
+        data_lines=["55276 30.0 " + f"{c} 0.0 0.0 {s}",
+                    "55276 60.0 " + f"{c} 0.0 0.0 {s}"],
+    )
+    aem = AEMFile.read(p)
+    out = aem.rotate_vectors(np.array([1.0, 0.0, 0.0]))
+    assert out.shape == (2, 3)
+    assert np.allclose(out, [[0.0, 1.0, 0.0], [0.0, 1.0, 0.0]], atol=1e-6)
+
+
+def test_AEM_zero_norm_quaternion_rejected(tmp_path):
+    p = _write_aem(
+        tmp_path,
+        data_lines=["55276 30.0 0.0 0.0 0.0 0.0", "55276 60.0 0.0 0.0 0.0 1.0"],
+    )
+    with pytest.raises(ValueError, match="Zero-norm"):
+        AEMFile.read(p)
 
 
 def test_AEM_read_via_base_class():
@@ -101,7 +162,20 @@ def test_AEM_roundtrip_iso_quaternion(tmp_path):
     assert text.splitlines()[0] == "CIC_AEM_VERS = 1.0"
     back = AEMFile.read(out)
     assert np.allclose(back.data.time.mjd, src.data.time.mjd)
-    assert np.allclose(back.data["attitude"].value, src.data["attitude"].value)
+    assert np.allclose(_att_float(back), _att_float(src), atol=1e-6)
+
+
+def test_AEM_roundtrip_preserves_scalar_last(tmp_path):
+    src = AEMFile.read(RESSOURCES / "AEM_test_quaternion_last.txt")
+    out = tmp_path / "out.txt"
+    src.save_txt(out)
+    text = out.read_text()
+    # scalar (first value ~0.003) must be the LAST field on data lines
+    first_data = [ln for ln in text.splitlines() if ln.strip() and ln.split()[0].isdigit()][0]
+    assert first_data.split()[-1].startswith("0.003")
+    back = AEMFile.read(out)
+    assert back.quaternion_type == "LAST"
+    assert np.allclose(_att_float(back), _att_float(src), atol=1e-6)
 
 
 def test_AEM_invalid_ref_frame_a(tmp_path):

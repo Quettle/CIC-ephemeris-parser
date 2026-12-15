@@ -6,6 +6,7 @@ import astropy.timeseries
 import astropy.units as u
 import astropy.time as time
 import numpy as np
+import quaternion
 
 CIC_TYPES = ("OEM", "AEM", "MEM", "MPM")
 TIME_SCALES = ("utc", "tai", "tt", "tdb")
@@ -313,8 +314,15 @@ class AEMFile(CICFile):
         attitude_type = meta["ATTITUDE_TYPE"].upper()
         if attitude_type == "QUATERNION":
             epochs, values = _parse_data_lines(f, scale, allowed_fields=(4,))
+            quaternion_type = meta.get("QUATERNION_TYPE", "FIRST").upper()
+            if quaternion_type == "LAST":
+                values = values[:, [3, 0, 1, 2]]
+            norms = np.linalg.norm(values, axis=1)
+            if np.any(norms == 0):
+                raise ValueError("Zero-norm quaternion in data")
+            values = values / norms[:, None]
             ts = astropy.timeseries.TimeSeries(time=epochs)
-            ts["attitude"] = values * u.dimensionless_unscaled
+            ts["attitude"] = quaternion.from_float_array(values)
         elif attitude_type == "EULER_ANGLE":
             epochs, values = _parse_data_lines(f, scale, allowed_fields=(3,))
             ts = astropy.timeseries.TimeSeries(time=epochs)
@@ -323,6 +331,48 @@ class AEMFile(CICFile):
             raise ValueError("ATTITUDE_TYPE must be QUATERNION or EULER_ANGLE")
         return ts
 
+    @property
+    def quaternions(self) -> np.ndarray:
+        """Attitude as a quaternion array, scalar-first [w, x, y, z], unit norm.
+
+        Euler-angle files are converted using their EULER_ROT_SEQ.
+        """
+        att = self.data["attitude"]
+        if getattr(att, "dtype", None) is not None and att.dtype == np.dtype("quaternion"):
+            return np.asarray(att)
+        if self.attitude_type == "QUATERNION":
+            arr = np.asarray(att.to(u.dimensionless_unscaled).value
+                             if hasattr(att, "to") else att)
+            return quaternion.from_float_array(arr)
+        from scipy.spatial.transform import Rotation
+
+        seq = "".join("XYZ"[int(c) - 1] for c in self.euler_rot_seq)
+        angles = np.asarray(
+            att.to(u.deg).value if hasattr(att, "to") else att
+        )
+        q_xyzw = Rotation.from_euler(seq, angles, degrees=True).as_quat()
+        return quaternion.from_float_array(q_xyzw[:, [3, 0, 1, 2]])
+
+    @property
+    def rotation_matrices(self) -> np.ndarray:
+        """Attitude as (N, 3, 3) rotation matrices."""
+        return quaternion.as_rotation_matrix(self.quaternions)
+
+    def rotate_vectors(self, vectors: np.ndarray) -> np.ndarray:
+        """Apply each attitude quaternion to a 3-vector (or matching (N, 3) set)."""
+        qs = self.quaternions
+        v = np.asarray(vectors, dtype=float)
+        if v.ndim == 1:
+            return quaternion.rotate_vectors(qs, v)
+        mats = quaternion.as_rotation_matrix(qs)
+        return np.einsum("nij,nj->ni", mats, v)
+
     def _serialize_data(self, date_format: str) -> list[str]:
-        att = np.asarray(self.data["attitude"].value)
-        return _format_rows(_epoch_tokens(self.data.time, date_format), [att])
+        if self.attitude_type == "QUATERNION":
+            arr = quaternion.as_float_array(np.asarray(self.data["attitude"]))
+            if self.quaternion_type == "LAST":
+                arr = arr[:, [1, 2, 3, 0]]
+            cols = [arr]
+        else:
+            cols = [np.asarray(self.data["attitude"].to(u.deg).value)]
+        return _format_rows(_epoch_tokens(self.data.time, date_format), cols)
