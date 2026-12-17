@@ -9,6 +9,8 @@ import astropy.time as time
 import numpy as np
 import quaternion
 
+from . import interpolate as _interp
+
 CIC_TYPES = ("OEM", "AEM", "MEM", "MPM")
 TIME_SCALES = ("utc", "tai", "tt", "tdb")
 
@@ -325,6 +327,24 @@ class OEMFile(CICFile):
             cols.append(np.asarray(self.data["velocity"].to(u.km / u.s).value))
         return _format_rows(_epoch_tokens(t, date_format), cols)
 
+    def interpolate(self, times, method: str = "linear", extrapolate: bool = False):
+        """Interpolate position/velocity at `times` (any time scale).
+
+        Returns a TimeSeries with the file's columns at the query epochs.
+        """
+        scale = self.data.time.scale
+        x = self.data.time.mjd
+        xq = _interp.to_query_mjd(times, scale)
+        ts = astropy.timeseries.TimeSeries(time=_interp.query_time(xq, scale))
+        pos = _interp.interp_array(x, self.data["position"].to(u.km).value, xq, method, extrapolate)
+        ts["position"] = pos * u.km
+        if "velocity" in self.data.colnames:
+            vel = _interp.interp_array(
+                x, self.data["velocity"].to(u.km / u.s).value, xq, method, extrapolate
+            )
+            ts["velocity"] = vel * u.km / u.s
+        return ts
+
 
 VALID_EULER_SEQUENCES = {
     "131", "132", "121", "123", "212", "213",
@@ -513,6 +533,25 @@ class AEMFile(CICFile):
         else:
             cols = [np.asarray(self.data["attitude"].to(u.deg).value)]
         return _format_rows(_epoch_tokens(self.data.time, date_format), cols)
+
+    def interpolate(self, times, method: Optional[str] = None, extrapolate: bool = False):
+        """Interpolate attitude at `times`. Default method: 'slerp' for quaternions,
+        'linear' for Euler angles. Euler angles are unwrapped before interpolation."""
+        scale = self.data.time.scale
+        x = self.data.time.mjd
+        xq = _interp.to_query_mjd(times, scale)
+        ts = astropy.timeseries.TimeSeries(time=_interp.query_time(xq, scale))
+        if self.attitude_type == "QUATERNION":
+            method = method or "slerp"
+            ts["attitude"] = _interp.interp_quaternion(x, self.quaternions, xq, method, extrapolate)
+        else:
+            method = method or "linear"
+            ang = self.data["attitude"].to(u.deg).value
+            if method in _interp.CONTINUOUS_METHODS:
+                ang = np.rad2deg(np.unwrap(np.deg2rad(ang), axis=0))
+            out = _interp.interp_array(x, ang, xq, method, extrapolate)
+            ts["attitude"] = out * u.deg
+        return ts
 
 
 def _sa_variants(base: str, type_: str, size: int, unit: str) -> dict:
@@ -768,6 +807,49 @@ class MEMFile(CICFile):
         for i, ep in enumerate(epochs):
             lines.append(ep + " " + " ".join(_format_value(self.value_type, v) for v in arr[i]))
         return lines
+
+    def interpolate(self, times, method: Optional[str] = None, extrapolate: bool = False):
+        """Interpolate the MEM data at `times`.
+
+        Default method is 'previous' (zero-order hold) for INTEGER/STRING data —
+        change-only quantities like modes or visibility flags — and 'linear' for
+        REAL data. For 'previous', query times after the last epoch return the
+        last tabulated value.
+        """
+        if method is None:
+            method = "previous" if self.value_type in ("INTEGER", "STRING") else "linear"
+        if self.value_type == "STRING" and method != "previous":
+            raise ValueError("Only method='previous' is supported for STRING data")
+        scale = self.data.time.scale
+        x = self.data.time.mjd
+        xq = _interp.to_query_mjd(times, scale)
+        if self.content in self.data.colnames:
+            col = self.data[self.content]
+            arr = col.value if hasattr(col, "value") else np.asarray(col)
+            if arr.ndim == 1:
+                arr = arr.reshape(-1, 1)
+        else:
+            arr = np.column_stack(
+                [
+                    (
+                        self.data[f"{self.content}_{j + 1}"].value
+                        if hasattr(self.data[f"{self.content}_{j + 1}"], "value")
+                        else np.asarray(self.data[f"{self.content}_{j + 1}"])
+                    )
+                    for j in range(self.value_size)
+                ]
+            )
+        out = _interp.interp_array(x, arr, xq, method, extrapolate)
+        ts = astropy.timeseries.TimeSeries(time=_interp.query_time(xq, scale))
+        if self.value_type == "STRING":
+            ts[self.content] = out if self.value_size > 1 else out[:, 0]
+        elif self.content in self.data.colnames:
+            q = out * self.units[0]
+            ts[self.content] = q if self.value_size > 1 else q[:, 0]
+        else:
+            for j in range(self.value_size):
+                ts[f"{self.content}_{j + 1}"] = out[:, j] * self.units[j]
+        return ts
 
 
 class MPMFile(CICFile):
