@@ -252,7 +252,7 @@ def test_MPM_wrong_data_size(tmp_path):
         "USER_DEFINED_SIZE = 3\nUSER_DEFINED_TYPE = REAL\nUSER_DEFINED_UNIT = [m]\n\n"
         "DATA = 1.0 2.0\n"
     )
-    with pytest.raises(ValueError, match="DATA must have 3"):
+    with pytest.raises(ValueError, match="must have 3"):
         MPMFile.read(p)
 
 

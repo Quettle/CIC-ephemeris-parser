@@ -2,6 +2,7 @@ import re
 from pathlib import Path
 from typing import Any, Optional, Union
 
+import astropy.table
 import astropy.timeseries
 import astropy.units as u
 import astropy.time as time
@@ -555,19 +556,59 @@ CIC_QUANTITIES: dict[str, tuple[str, int, str]] = {
 }
 
 
-def _parse_unit(s: str) -> u.Unit:
+def _parse_units(s: str, size: int) -> list:
+    """Parse a bracketed unit string into a list of `size` astropy units.
+
+    Supports a single unit ([km]) replicated across fields, or a comma-separated
+    list with one unit per field ([deg, deg, dB, deg, dB, deg]).
+    """
     s = s.strip()
     if not (s.startswith("[") and s.endswith("]")):
         raise ValueError(f"Invalid unit notation: {s!r} (must be bracketed, e.g. [km/s])")
     inner = s[1:-1].strip()
-    if inner in ("n/a", "1", ""):
-        return u.dimensionless_unscaled
-    if inner == "%":
-        return u.percent
-    try:
-        return u.Unit(inner)
-    except Exception as e:
-        raise ValueError(f"Invalid unit: {s!r}") from e
+
+    def one(p: str) -> u.Unit:
+        p = p.strip()
+        if p in ("n/a", "1", ""):
+            return u.dimensionless_unscaled
+        if p == "%":
+            return u.percent
+        try:
+            return u.Unit(p)
+        except Exception as e:
+            raise ValueError(f"Invalid unit: [{p}]") from e
+
+    if "," not in inner:
+        units = [one(inner)]
+    else:
+        units = [one(p) for p in inner.split(",")]
+    if len(units) == 1 and size > 1:
+        units = units * size
+    if len(units) != size:
+        raise ValueError(
+            f"Unit list {s!r} has {len(units)} entries but USER_DEFINED_SIZE is {size}"
+        )
+    return units
+
+
+def _parse_unit(s: str) -> u.Unit:
+    return _parse_units(s, 1)[0]
+
+
+def _homogeneous(units: list) -> bool:
+    return all(x == units[0] for x in units)
+
+
+def _store_mem_columns(ts, content: str, values, type_: str, size: int, units: list):
+    """Attach parsed values to a TimeSeries: one column if homogeneous, else per-field."""
+    if type_ == "STRING":
+        ts[content] = values if size > 1 else values[:, 0]
+    elif _homogeneous(units):
+        q = values * units[0]
+        ts[content] = q if size > 1 else q[:, 0]
+    else:
+        for j in range(size):
+            ts[f"{content}_{j + 1}"] = values[:, j] * units[j]
 
 
 def _mem_spec(meta: dict[str, str]):
@@ -627,7 +668,8 @@ class MEMFile(CICFile):
         self.protocol, self.content, self.value_type, self.value_size, self.unit_str = (
             _mem_spec(meta)
         )
-        self.unit = _parse_unit(self.unit_str)
+        self.units = _parse_units(self.unit_str, self.value_size)
+        self.unit = self.units[0] if _homogeneous(self.units) else None
         self.data = data
         super().__init__(header, meta, data)
 
@@ -669,18 +711,16 @@ class MEMFile(CICFile):
             raise NotImplementedError(
                 f"protocol {protocol!r} not supported (only CIC and NONE)"
             )
-        unit = _parse_unit(unit_str)
+        units = _parse_units(unit_str, size)
         arr = np.asarray(values)
         if arr.ndim == 1:
             arr = arr.reshape(-1, 1)
         if arr.shape != (len(t), size):
             raise ValueError(f"values must have shape ({len(t)}, {size}), got {arr.shape}")
         ts = astropy.timeseries.TimeSeries(time=t)
-        if type_ == "STRING":
-            ts[content] = arr if size > 1 else arr[:, 0]
-        else:
-            q = arr.astype(float if type_ == "REAL" else int) * unit
-            ts[content] = q if size > 1 else q[:, 0]
+        if type_ != "STRING":
+            arr = arr.astype(float if type_ == "REAL" else int)
+        _store_mem_columns(ts, content, arr, type_, size, units)
         meta = {
             "OBJECT_NAME": object_name,
             "OBJECT_ID": object_id,
@@ -703,18 +743,26 @@ class MEMFile(CICFile):
             f, scale, allowed_fields=(size,), cast=_cast_for(type_)
         )
         ts = astropy.timeseries.TimeSeries(time=epochs)
-        if type_ == "STRING":
-            ts[content] = values if size > 1 else values[:, 0]
-        else:
-            q = values * _parse_unit(unit_str)
-            ts[content] = q if size > 1 else q[:, 0]
+        _store_mem_columns(ts, content, values, type_, size, _parse_units(unit_str, size))
         return ts
 
     def _serialize_data(self, date_format: str) -> list[str]:
-        col = self.data[self.content]
-        arr = col.value if hasattr(col, "value") else np.asarray(col)
-        if arr.ndim == 1:
-            arr = arr.reshape(-1, 1)
+        if self.content in self.data.colnames:
+            col = self.data[self.content]
+            arr = col.value if hasattr(col, "value") else np.asarray(col)
+            if arr.ndim == 1:
+                arr = arr.reshape(-1, 1)
+        else:
+            arr = np.column_stack(
+                [
+                    (
+                        self.data[f"{self.content}_{j + 1}"].value
+                        if hasattr(self.data[f"{self.content}_{j + 1}"], "value")
+                        else np.asarray(self.data[f"{self.content}_{j + 1}"])
+                    )
+                    for j in range(self.value_size)
+                ]
+            )
         epochs = _epoch_tokens(self.data.time, date_format)
         lines = []
         for i, ep in enumerate(epochs):
@@ -726,16 +774,17 @@ class MPMFile(CICFile):
     def __init__(self, header: Header, meta: dict[str, Any], data):
         if header.cic_type != "MPM":
             raise ValueError("Not an MPM file")
-        try:
-            self.object_name: str = meta["OBJECT_NAME"]
-            self.object_id: str = meta["OBJECT_ID"]
-        except KeyError as e:
-            raise ValueError("Missing required metadata") from e
+        self.object_name: str = meta.get("OBJECT_NAME", "UNKNOWN")
+        self.object_id: str = meta.get("OBJECT_ID", "UNKNOWN")
         self.protocol, self.content, self.value_type, self.value_size, self.unit_str = (
             _mem_spec(meta)
         )
-        self.unit = _parse_unit(self.unit_str)
+        self.units = _parse_units(self.unit_str, self.value_size)
+        self.unit = self.units[0] if _homogeneous(self.units) else None
         self.data = data
+        self.is_tabular = isinstance(data, astropy.table.Table) or (
+            isinstance(data, u.Quantity) and data.ndim == 2
+        )
         super().__init__(header, meta, data)
 
     @classmethod
@@ -765,13 +814,22 @@ class MPMFile(CICFile):
             if type_ not in ("INTEGER", "REAL", "STRING"):
                 raise ValueError("user_defined_type must be INTEGER, REAL or STRING")
             arr0 = np.asarray(values, dtype=object)
-            size = user_defined_size if user_defined_size is not None else arr0.size
+            if user_defined_size is not None:
+                size = user_defined_size
+            elif arr0.ndim == 2:
+                size = arr0.shape[1]
+            else:
+                size = arr0.size
             unit_str = user_defined_unit
         else:
             raise NotImplementedError(
                 f"protocol {protocol!r} not supported (only CIC and NONE)"
             )
-        data = cls._build_value(values, type_, size, _parse_unit(unit_str))
+        arr = np.asarray(values, dtype=object)
+        is_tabular = arr.ndim == 2
+        rows = [list(r) for r in arr] if is_tabular else [list(arr.reshape(-1))]
+        units = _parse_units(unit_str, size)
+        data = cls._build_table(rows, type_, size, units, content, is_tabular)
         meta = {
             "OBJECT_NAME": object_name,
             "OBJECT_ID": object_id,
@@ -786,33 +844,70 @@ class MPMFile(CICFile):
         return cls(header, meta, data)
 
     @staticmethod
-    def _build_value(tokens, type_: str, size: int, unit: u.Unit):
-        arr = np.asarray(list(tokens))
-        if arr.size != size:
-            raise ValueError(f"DATA must have {size} value(s), got {arr.size}")
+    def _build_table(rows: list, type_: str, size: int, units: list, content: str, is_tabular: bool):
+        """Build MPM data: static row -> 1-D, tabular -> 2-D; mixed units -> QTable."""
+        for r in rows:
+            if len(r) != size:
+                raise ValueError(f"Data rows must have {size} value(s), got {len(r)}")
         if type_ == "STRING":
-            return arr.astype(str)
-        cast = _cast_for(type_)
-        return np.array([cast(x) for x in arr]) * unit
+            arr = np.array(rows, dtype=str)
+            if not is_tabular:
+                return arr[0] if size > 1 else arr[0, 0]
+        else:
+            cast = _cast_for(type_)
+            arr = np.array([[cast(x) for x in r] for r in rows])
+            if _homogeneous(units):
+                q = arr * units[0]
+                if not is_tabular:
+                    return q[0] if size > 1 else q[0, 0]
+                return q[:, 0] if size == 1 else q
+        table = astropy.table.QTable()
+        for j in range(size):
+            name = content if size == 1 else f"{content}_{j + 1}"
+            table[name] = arr[:, j] if type_ == "STRING" else arr[:, j] * units[j]
+        return table
 
     @classmethod
     def _read_body(cls, f):
         meta: dict[str, str] = {}
-        data_tokens = None
+        static_tokens = None
+        data_rows: list = []
         for raw in f:
             line = raw.strip()
             if not line or line.startswith("COMMENT") or line in ("META_START", "META_STOP"):
                 continue
             if line.startswith("DATA"):
-                data_tokens = line.partition("=")[2].split()
+                static_tokens = line.partition("=")[2].split()
             elif "=" in line:
                 k, v = _parse_kvn_value(line)
                 meta[k] = v
-        if data_tokens is None:
-            raise ValueError("DATA line not found")
-        protocol, content, type_, size, unit_str = _mem_spec(meta)
-        data = cls._build_value(data_tokens, type_, size, _parse_unit(unit_str))
+            else:
+                data_rows.append(line.split())
+        if static_tokens is not None and data_rows:
+            raise ValueError("MPM file mixes a DATA= line with raw data rows")
+        if static_tokens is None and not data_rows:
+            raise ValueError("No DATA line or data rows found")
+        _, content, type_, size, unit_str = _mem_spec(meta)
+        units = _parse_units(unit_str, size)
+        rows = [static_tokens] if static_tokens is not None else data_rows
+        data = cls._build_table(rows, type_, size, units, content, static_tokens is None)
         return meta, data
+
+    def _serialize_rows(self) -> list[str]:
+        d = self.data
+        if isinstance(d, astropy.table.Table):
+            arr = np.column_stack(
+                [
+                    c.value if hasattr(c, "value") else np.asarray(c)
+                    for c in (d[name] for name in d.colnames)
+                ]
+            )
+        else:
+            a = d.value if hasattr(d, "value") else np.asarray(d)
+            arr = a.reshape(-1, 1) if a.ndim == 1 else a
+        return [
+            " ".join(_format_value(self.value_type, v) for v in row) for row in arr
+        ]
 
     def save_txt(self, path, date_format: str = "mjd"):
         lines = [f"CIC_{self.header.cic_type}_VERS = {self.header.version}"]
@@ -822,11 +917,21 @@ class MPMFile(CICFile):
         lines.append(f"CREATION_DATE = {self.header.creation_date.utc.isot}")
         lines.append(f"ORIGINATOR = {self.header.originator}")
         lines.append("")
-        for k, v in self.meta.items():
-            lines.append(f"{k} = {v}")
-        lines.append("")
-        arr = self.data.value if hasattr(self.data, "value") else np.asarray(self.data)
-        lines.append("DATA = " + " ".join(_format_value(self.value_type, v) for v in arr))
+        if self.is_tabular:
+            lines.append("META_START")
+            lines.append("")
+            for k, v in self.meta.items():
+                lines.append(f"{k} = {v}")
+            lines.append("")
+            lines.append("META_STOP")
+            lines.append("")
+            lines.extend(self._serialize_rows())
+        else:
+            for k, v in self.meta.items():
+                lines.append(f"{k} = {v}")
+            lines.append("")
+            arr = self.data.value if hasattr(self.data, "value") else np.asarray(self.data)
+            lines.append("DATA = " + " ".join(_format_value(self.value_type, v) for v in arr))
         Path(path).write_text("\n".join(lines) + "\n")
 
 
