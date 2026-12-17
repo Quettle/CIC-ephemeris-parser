@@ -1,8 +1,8 @@
-import astropy.units as u
+from pathlib import Path
+
 import numpy as np
 import pytest
 import quaternion
-from pathlib import Path
 
 from cic_data_parser.cic_file import AEMFile, CICFile
 
@@ -171,7 +171,7 @@ def test_AEM_roundtrip_preserves_scalar_last(tmp_path):
     src.save_txt(out)
     text = out.read_text()
     # scalar (first value ~0.003) must be the LAST field on data lines
-    first_data = [ln for ln in text.splitlines() if ln.strip() and ln.split()[0].isdigit()][0]
+    first_data = next(ln for ln in text.splitlines() if ln.strip() and ln.split()[0].isdigit())
     assert first_data.split()[-1].startswith("0.003")
     back = AEMFile.read(out)
     assert back.quaternion_type == "LAST"

@@ -1,7 +1,7 @@
 [project]
 name = "cic-data-parser"
 version = "0.1.0"
-description = "Add your description here"
+description = "Read and write CIC (CNES Concurrent Engineering) ephemeris files (OEM/AEM/MEM/MPM) as astropy/numpy objects"
 readme = "README.md"
 authors = [
     { name = "Nicolas Lequette", email = "nicolas.lequette@orange.fr" }

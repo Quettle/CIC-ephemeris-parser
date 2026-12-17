@@ -1,6 +1,7 @@
+from pathlib import Path
+
 import numpy as np
 import pytest
-from pathlib import Path
 
 from cic_data_parser.cic_file import CICFile, OEMFile
 

@@ -1,6 +1,7 @@
+from pathlib import Path
+
 import numpy as np
 import pytest
-from pathlib import Path
 
 from cic_data_parser import AEMFile, MEMFile, MPMFile, OEMFile, loadtxt, savetxt
 
@@ -46,3 +47,16 @@ def test_savetxt_mpm(tmp_path):
     back = loadtxt(out)
     assert isinstance(back, MPMFile)
     assert np.allclose(back.data.value, src.data.value)
+
+
+def test_meta_comments_preserved_on_roundtrip(tmp_path):
+    # the spec AEM example has a COMMENT inside the metadata block
+    src = loadtxt(RESSOURCES / "AEM_test_quaternion.txt")
+    assert src.meta_comments == ["Attitude is expressed using quaternions"]
+    out = tmp_path / "aem.txt"
+    savetxt(out, src)
+    text = out.read_text()
+    assert "COMMENT Attitude is expressed using quaternions" in text
+    back = loadtxt(out)
+    assert back.meta_comments == src.meta_comments
+    assert back.meta == src.meta

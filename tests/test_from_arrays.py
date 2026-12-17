@@ -1,8 +1,8 @@
+import astropy.units as u
 import numpy as np
 import pytest
-import astropy.time as time
-import astropy.units as u
 import quaternion
+from astropy import time
 
 from cic_data_parser import AEMFile, OEMFile
 

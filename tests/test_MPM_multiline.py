@@ -1,8 +1,9 @@
+from pathlib import Path
+
+import astropy.table
+import astropy.units as u
 import numpy as np
 import pytest
-import astropy.units as u
-import astropy.table
-from pathlib import Path
 
 from cic_data_parser import MPMFile, loadtxt, savetxt
 

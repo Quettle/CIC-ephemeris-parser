@@ -1,8 +1,8 @@
 """Interpolation helpers for CIC time series (OEM/AEM/MEM)."""
 
 import numpy as np
-import astropy.time as time
 import quaternion
+from astropy import time
 from scipy.interpolate import CubicSpline, PchipInterpolator
 from scipy.spatial.transform import Rotation, Slerp
 

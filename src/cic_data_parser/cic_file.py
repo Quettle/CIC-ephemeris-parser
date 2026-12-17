@@ -1,13 +1,13 @@
 import re
 from pathlib import Path
-from typing import Any, Optional, Union
+from typing import Any
 
 import astropy.table
 import astropy.timeseries
 import astropy.units as u
-import astropy.time as time
 import numpy as np
 import quaternion
+from astropy import time
 
 from . import interpolate as _interp
 
@@ -20,9 +20,9 @@ class Header:
         self,
         cic_type: str,
         version: str,
-        creation_date: Union[time.Time, str],
+        creation_date: time.Time | str,
         originator: str,
-        comment: Optional[str],
+        comment: str | list[str] | None = None,
     ):
         cic_type = cic_type.upper()
         if cic_type not in CIC_TYPES:
@@ -52,7 +52,17 @@ class Header:
                 raise ValueError("Invalid date type")
 
         self.originator = originator
-        self.comment = comment
+        if comment is None:
+            self.comments: list[str] = []
+        elif isinstance(comment, str):
+            self.comments = [comment] if comment else []
+        else:
+            self.comments = list(comment)
+
+    @property
+    def comment(self) -> str | None:
+        """All header comments joined into a single string (None if empty)."""
+        return "\n".join(self.comments) if self.comments else None
 
 
 def _parse_kvn_value(line: str) -> tuple[str, str]:
@@ -75,25 +85,24 @@ def _read_header(f) -> tuple[str, Header]:
     while line.startswith("COMMENT"):
         comments.append(line[len("COMMENT") :].strip())
         line = f.readline()
-    comment = "\n".join(comments) if comments else None
-
     creation_date = _parse_kvn_value(line)[1]
     line = f.readline()
     originator = _parse_kvn_value(line)[1]
     try:
-        header = Header(cic_type, version, creation_date, originator, comment)
+        header = Header(cic_type, version, creation_date, originator, comments)
     except ValueError as e:
         raise ValueError("Invalid header") from e
     return cic_type, header
 
 
-def _read_meta(f) -> dict[str, str]:
+def _read_meta(f) -> tuple[dict[str, str], list[str]]:
     line = f.readline()
     while line and line.strip() != "META_START":
         line = f.readline()
     if not line:
         raise ValueError("META_START not found")
     meta: dict[str, str] = {}
+    comments: list[str] = []
     while True:
         line = f.readline()
         if not line:
@@ -101,12 +110,15 @@ def _read_meta(f) -> dict[str, str]:
         stripped = line.strip()
         if stripped == "META_STOP":
             break
-        if line.startswith("COMMENT") or not stripped:
+        if line.startswith("COMMENT"):
+            comments.append(line[len("COMMENT") :].strip())
+            continue
+        if not stripped:
             continue
         if "=" in line:
             k, v = _parse_kvn_value(line)
             meta[k] = v
-    return meta
+    return meta, comments
 
 
 def _is_iso_epoch(token: str) -> bool:
@@ -142,7 +154,7 @@ def _parse_data_lines(f, scale: str, allowed_fields=(3, 6), cast=float):
     return epochs, values
 
 
-def _coerce_epochs(epochs, time_system: Optional[str]) -> time.Time:
+def _coerce_epochs(epochs, time_system: str | None) -> time.Time:
     if isinstance(epochs, time.Time):
         t = epochs
     else:
@@ -178,9 +190,10 @@ def _format_rows(epochs: list[str], columns: list[np.ndarray]) -> list[str]:
 
 
 class CICFile:
-    def __init__(self, header: Header, meta: dict[str, Any], data):
+    def __init__(self, header: Header, meta: dict[str, Any], data, meta_comments=None):
         self.header = header
         self.meta = meta
+        self.meta_comments = list(meta_comments) if meta_comments else []
         self.data = data
 
     @classmethod
@@ -203,14 +216,14 @@ class CICFile:
                 raise TypeError(
                     f"expected to create an instance of {cls} but read file was of type {cic_type}"
                 )
-            meta, data = cls_inst._read_body(f)
-        return cls_inst(header, meta, data)
+            meta, meta_comments, data = cls_inst._read_body(f)
+        return cls_inst(header, meta, data, meta_comments=meta_comments)
 
     @classmethod
     def _read_body(cls, f):
-        meta = _read_meta(f)
+        meta, comments = _read_meta(f)
         data = cls._read_data(f, meta)
-        return meta, data
+        return meta, comments, data
 
     def save_txt(self, path, date_format: str = "mjd"):
         if self.header.cic_type not in ("OEM", "AEM", "MEM"):
@@ -222,13 +235,14 @@ class CICFile:
         lines = [
             f"CIC_{self.header.cic_type}_VERS = {self.header.version}",
         ]
-        if self.header.comment:
-            for c in self.header.comment.split("\n"):
-                lines.append(f"COMMENT {c}")
+        for c in self.header.comments:
+            lines.append(f"COMMENT {c}")
         lines.append(f"CREATION_DATE = {self.header.creation_date.utc.isot}")
         lines.append(f"ORIGINATOR = {self.header.originator}")
         lines.append("")
         lines.append("META_START")
+        for c in self.meta_comments:
+            lines.append(f"COMMENT {c}")
         lines.append("")
         for k, v in self.meta.items():
             lines.append(f"{k} = {v}")
@@ -248,6 +262,7 @@ class OEMFile(CICFile):
         header: Header,
         meta: dict[str, Any],
         data: astropy.timeseries.TimeSeries,
+        meta_comments=None,
     ):
         if header.cic_type != "OEM":
             raise ValueError("Not an OEM file")
@@ -263,7 +278,7 @@ class OEMFile(CICFile):
         except KeyError as e:
             raise ValueError("Missing required metadata") from e
         self.data: astropy.timeseries.TimeSeries = data
-        super().__init__(header, meta, data)
+        super().__init__(header, meta, data, meta_comments)
 
     @classmethod
     def from_arrays(
@@ -276,11 +291,11 @@ class OEMFile(CICFile):
         object_id: str = "UNKNOWN",
         center_name: str = "EARTH",
         ref_frame: str = "EME2000",
-        time_system: Optional[str] = None,
+        time_system: str | None = None,
         version: str = "1.0",
         creation_date=None,
         originator: str = "UNKNOWN",
-        comment: Optional[str] = None,
+        comment: str | None = None,
     ) -> "OEMFile":
         """Build an OEMFile from raw arrays.
 
@@ -358,6 +373,7 @@ class AEMFile(CICFile):
         header: Header,
         meta: dict[str, Any],
         data: astropy.timeseries.TimeSeries,
+        meta_comments=None,
     ):
         if header.cic_type != "AEM":
             raise ValueError("Not an AEM file")
@@ -392,7 +408,7 @@ class AEMFile(CICFile):
                     f"Invalid EULER_ROT_SEQ, must be one of {sorted(VALID_EULER_SEQUENCES)}"
                 )
         self.data: astropy.timeseries.TimeSeries = data
-        super().__init__(header, meta, data)
+        super().__init__(header, meta, data, meta_comments)
 
     @classmethod
     def from_arrays(
@@ -406,14 +422,14 @@ class AEMFile(CICFile):
         ref_frame_a: str = "EME2000",
         ref_frame_b: str = "SC_BODY_1",
         attitude_dir: str = "A2B",
-        time_system: Optional[str] = None,
+        time_system: str | None = None,
         quaternion_type: str = "FIRST",
         euler_rot_seq: str = "313",
-        center_name: Optional[str] = None,
+        center_name: str | None = None,
         version: str = "1.0",
         creation_date=None,
         originator: str = "UNKNOWN",
-        comment: Optional[str] = None,
+        comment: str | None = None,
     ) -> "AEMFile":
         """Build an AEMFile from raw arrays.
 
@@ -534,7 +550,7 @@ class AEMFile(CICFile):
             cols = [np.asarray(self.data["attitude"].to(u.deg).value)]
         return _format_rows(_epoch_tokens(self.data.time, date_format), cols)
 
-    def interpolate(self, times, method: Optional[str] = None, extrapolate: bool = False):
+    def interpolate(self, times, method: str | None = None, extrapolate: bool = False):
         """Interpolate attitude at `times`. Default method: 'slerp' for quaternions,
         'linear' for Euler angles. Euler angles are unwrapped before interpolation."""
         scale = self.data.time.scale
@@ -693,7 +709,7 @@ def _format_value(type_: str, v) -> str:
 
 
 class MEMFile(CICFile):
-    def __init__(self, header: Header, meta: dict[str, Any], data):
+    def __init__(self, header: Header, meta: dict[str, Any], data, meta_comments=None):
         if header.cic_type != "MEM":
             raise ValueError("Not a MEM file")
         try:
@@ -710,7 +726,7 @@ class MEMFile(CICFile):
         self.units = _parse_units(self.unit_str, self.value_size)
         self.unit = self.units[0] if _homogeneous(self.units) else None
         self.data = data
-        super().__init__(header, meta, data)
+        super().__init__(header, meta, data, meta_comments)
 
     @classmethod
     def from_arrays(
@@ -720,16 +736,16 @@ class MEMFile(CICFile):
         *,
         content: str,
         protocol: str = "NONE",
-        user_defined_size: Optional[int] = None,
+        user_defined_size: int | None = None,
         user_defined_type: str = "REAL",
         user_defined_unit: str = "[n/a]",
         object_name: str = "UNKNOWN",
         object_id: str = "UNKNOWN",
-        time_system: Optional[str] = None,
+        time_system: str | None = None,
         version: str = "1.0",
         creation_date=None,
         originator: str = "UNKNOWN",
-        comment: Optional[str] = None,
+        comment: str | None = None,
     ) -> "MEMFile":
         t = _coerce_epochs(epochs, time_system)
         protocol = protocol.upper()
@@ -808,7 +824,7 @@ class MEMFile(CICFile):
             lines.append(ep + " " + " ".join(_format_value(self.value_type, v) for v in arr[i]))
         return lines
 
-    def interpolate(self, times, method: Optional[str] = None, extrapolate: bool = False):
+    def interpolate(self, times, method: str | None = None, extrapolate: bool = False):
         """Interpolate the MEM data at `times`.
 
         Default method is 'previous' (zero-order hold) for INTEGER/STRING data —
@@ -853,7 +869,7 @@ class MEMFile(CICFile):
 
 
 class MPMFile(CICFile):
-    def __init__(self, header: Header, meta: dict[str, Any], data):
+    def __init__(self, header: Header, meta: dict[str, Any], data, meta_comments=None):
         if header.cic_type != "MPM":
             raise ValueError("Not an MPM file")
         self.object_name: str = meta.get("OBJECT_NAME", "UNKNOWN")
@@ -867,7 +883,7 @@ class MPMFile(CICFile):
         self.is_tabular = isinstance(data, astropy.table.Table) or (
             isinstance(data, u.Quantity) and data.ndim == 2
         )
-        super().__init__(header, meta, data)
+        super().__init__(header, meta, data, meta_comments)
 
     @classmethod
     def from_arrays(
@@ -876,7 +892,7 @@ class MPMFile(CICFile):
         *,
         content: str,
         protocol: str = "NONE",
-        user_defined_size: Optional[int] = None,
+        user_defined_size: int | None = None,
         user_defined_type: str = "REAL",
         user_defined_unit: str = "[n/a]",
         object_name: str = "UNKNOWN",
@@ -884,7 +900,7 @@ class MPMFile(CICFile):
         version: str = "1.0",
         creation_date=None,
         originator: str = "UNKNOWN",
-        comment: Optional[str] = None,
+        comment: str | None = None,
     ) -> "MPMFile":
         protocol = protocol.upper()
         if protocol == "CIC":
@@ -952,11 +968,15 @@ class MPMFile(CICFile):
     @classmethod
     def _read_body(cls, f):
         meta: dict[str, str] = {}
+        comments: list[str] = []
         static_tokens = None
         data_rows: list = []
         for raw in f:
             line = raw.strip()
-            if not line or line.startswith("COMMENT") or line in ("META_START", "META_STOP"):
+            if not line or line in ("META_START", "META_STOP"):
+                continue
+            if line.startswith("COMMENT"):
+                comments.append(line[len("COMMENT") :].strip())
                 continue
             if line.startswith("DATA"):
                 static_tokens = line.partition("=")[2].split()
@@ -973,7 +993,7 @@ class MPMFile(CICFile):
         units = _parse_units(unit_str, size)
         rows = [static_tokens] if static_tokens is not None else data_rows
         data = cls._build_table(rows, type_, size, units, content, static_tokens is None)
-        return meta, data
+        return meta, comments, data
 
     def _serialize_rows(self) -> list[str]:
         d = self.data
@@ -993,14 +1013,15 @@ class MPMFile(CICFile):
 
     def save_txt(self, path, date_format: str = "mjd"):
         lines = [f"CIC_{self.header.cic_type}_VERS = {self.header.version}"]
-        if self.header.comment:
-            for c in self.header.comment.split("\n"):
-                lines.append(f"COMMENT {c}")
+        for c in self.header.comments:
+            lines.append(f"COMMENT {c}")
         lines.append(f"CREATION_DATE = {self.header.creation_date.utc.isot}")
         lines.append(f"ORIGINATOR = {self.header.originator}")
         lines.append("")
         if self.is_tabular:
             lines.append("META_START")
+            for c in self.meta_comments:
+                lines.append(f"COMMENT {c}")
             lines.append("")
             for k, v in self.meta.items():
                 lines.append(f"{k} = {v}")
@@ -1009,6 +1030,8 @@ class MPMFile(CICFile):
             lines.append("")
             lines.extend(self._serialize_rows())
         else:
+            for c in self.meta_comments:
+                lines.append(f"COMMENT {c}")
             for k, v in self.meta.items():
                 lines.append(f"{k} = {v}")
             lines.append("")

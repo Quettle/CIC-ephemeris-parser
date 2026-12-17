@@ -1,8 +1,9 @@
+from pathlib import Path
+
+import astropy.units as u
 import numpy as np
 import pytest
-import astropy.units as u
-import astropy.time as time
-from pathlib import Path
+from astropy import time
 
 from cic_data_parser import CICFile, MEMFile, MPMFile
 from cic_data_parser.cic_file import CIC_QUANTITIES, _parse_unit
